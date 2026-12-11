@@ -169,6 +169,28 @@ def read_summary(run_dir: Path) -> Dict[str, object]:
         return {}
 
 
+def check_server(base_url: str, timeout: float = 10.0) -> Optional[str]:
+    """Return None if the model server answers /health as ready, else the reason.
+
+    Checked once when the campaign starts: a campaign launched while the
+    server was down once ran all 34 coevolution runs on connection errors.
+    """
+    from urllib import error, request
+
+    url = f"{base_url.rstrip('/')}/health"
+    try:
+        with request.urlopen(url, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8") or "{}")
+    except error.HTTPError as exc:
+        return f"{url} answered HTTP {exc.code}"
+    except Exception as exc:
+        return f"cannot reach {url} ({type(exc).__name__}: {exc})"
+    status = str(body.get("status", ""))
+    if status not in ("ready", "ok"):
+        return f"{url} reports status {status!r}; wait until the model has loaded"
+    return None
+
+
 def execute(args, jobs: List[Dict[str, object]]) -> int:
     root = Path(args.output_root)
     suffix = f"_{args.shard.replace('/', 'of')}" if args.shard else ""
@@ -251,6 +273,14 @@ def main(argv=None) -> int:
             print(f"{job['state']:6s} {job['name']}")
             print("       " + " ".join(job["command"]))
         return 0
+    if not args.dry_run and any(job["state"] != "done" for job in jobs):
+        problem = check_server(args.base_url)
+        if problem:
+            print(f"Model server is not ready: {problem}", file=sys.stderr)
+            print("Start the server, wait for 'Model loaded and ready.', then rerun this command.",
+                  file=sys.stderr)
+            return 2
+        print(f"Model server ready at {args.base_url}")
     return execute(args, jobs)
 
 

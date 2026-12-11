@@ -61,6 +61,11 @@ MAX_ROUND_REQUESTS = 4 * MAX_BATCH_SIZE
 
 # Global model state. A single model instance is shared by all requests.
 tokenizer: Optional[Any] = None
+# A second tokenizer instance used only by the request handler to measure
+# prompt length. Hugging Face fast tokenizers are not safe to call from two
+# threads at once: sharing one instance with the batch worker raised
+# "RuntimeError: Already borrowed" and returned HTTP 500 to some requests.
+count_tokenizer: Optional[Any] = None
 model: Optional[Any] = None
 model_device: torch.device = torch.device("cpu")
 load_mode = "not-loaded"
@@ -115,7 +120,7 @@ def _select_compute_dtype() -> torch.dtype:
 
 
 def _load_model() -> None:
-    global tokenizer, model, model_device, load_mode
+    global tokenizer, count_tokenizer, model, model_device, load_mode
 
     cuda_available = torch.cuda.is_available()
     compute_dtype = _select_compute_dtype()
@@ -138,6 +143,7 @@ def _load_model() -> None:
     # Decoder-only models continue from the last token, so batches are padded
     # on the left to keep every prompt's final token adjacent to its output.
     tokenizer.padding_side = "left"
+    count_tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=True)
 
     common_kwargs: dict[str, Any] = {
         "low_cpu_mem_usage": True,
@@ -209,12 +215,13 @@ def _load_model() -> None:
 
 
 def _free_model() -> None:
-    global tokenizer, model, model_device, load_mode
+    global tokenizer, count_tokenizer, model, model_device, load_mode
 
     print("Shutting down... freeing model memory.")
 
     model = None
     tokenizer = None
+    count_tokenizer = None
     model_device = torch.device("cpu")
     load_mode = "not-loaded"
 
@@ -491,7 +498,7 @@ def health() -> dict[str, Any]:
 
 @app.post("/generate")
 async def generate(request: GenerateRequest) -> dict[str, Any]:
-    if model is None or tokenizer is None or request_queue is None:
+    if model is None or tokenizer is None or count_tokenizer is None or request_queue is None:
         raise HTTPException(status_code=503, detail="Model is not ready.")
 
     if request.max_new_tokens > MAX_NEW_TOKENS_LIMIT:
@@ -507,7 +514,7 @@ async def generate(request: GenerateRequest) -> dict[str, Any]:
 
     prompt_tokens = min(
         MAX_INPUT_TOKENS,
-        len(tokenizer(request.prompt, add_special_tokens=True)["input_ids"]),
+        len(count_tokenizer(request.prompt, add_special_tokens=True)["input_ids"]),
     )
     future: "asyncio.Future[Dict[str, Any]]" = asyncio.get_running_loop().create_future()
     await request_queue.put(PendingRequest(request, future, prompt_tokens))

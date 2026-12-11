@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from experiments.run_campaign import ALL_CONFIGS, parse_args, parse_seeds, plan, run_state
+from experiments.run_campaign import ALL_CONFIGS, check_server, main, parse_args, parse_seeds, plan, run_state
 
 
 class CampaignPlanTests(unittest.TestCase):
@@ -61,6 +61,64 @@ class CampaignPlanTests(unittest.TestCase):
             parse_seeds("1,1")
         with tempfile.TemporaryDirectory() as root, self.assertRaises(ValueError):
             plan(self.args(root, "--phase", "fixed", "--configs", "huge_plus"))
+
+
+
+class _Health:
+    """Tiny local /health server; `status` None means the route returns 500."""
+
+    def __init__(self, status):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        reply = status
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if reply is None:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                body = json.dumps({"status": reply}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+class ServerCheckTests(unittest.TestCase):
+    def test_ready_server_passes(self):
+        server = _Health("ready")
+        try:
+            self.assertIsNone(check_server(server.url))
+        finally:
+            server.close()
+
+    def test_loading_or_failing_server_is_reported(self):
+        for status in ("not-ready", None):
+            server = _Health(status)
+            try:
+                self.assertIsNotNone(check_server(server.url))
+            finally:
+                server.close()
+
+    def test_unreachable_server_stops_the_campaign_before_any_run(self):
+        self.assertIsNotNone(check_server("http://127.0.0.1:9", timeout=2))
+        with tempfile.TemporaryDirectory() as root:
+            code = main(["--phase", "fixed", "--seeds", "1", "--configs", "small_plus",
+                         "--base-url", "http://127.0.0.1:9", "--output-root", root])
+            self.assertEqual(code, 2)
+            self.assertEqual(list(Path(root).iterdir()), [])
 
 
 if __name__ == "__main__":
